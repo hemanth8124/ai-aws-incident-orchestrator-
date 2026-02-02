@@ -1,0 +1,161 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<mule xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+    <!-- Load application.properties -->
+    <configuration-properties
+        file="application.properties"
+        doc:name="Application Properties"/>
+
+    <!-- Listener -->
+    <http:listener-config name="GENAI_HTTP_Listener_Config">
+        <http:listener-connection host="0.0.0.0" port="8085"/>
+    </http:listener-config>
+
+    <!-- OpenAI Provider -->
+    <http:request-config name="GENAI_PROVIDER_HTTP">
+        <http:request-connection protocol="HTTPS"
+                                 host="api.openai.com"
+                                 port="443"/>
+    </http:request-config>
+
+    <!-- ================= FLOW ================= -->
+
+    <flow name="genai-decision-flow">
+
+        <!-- Entry -->
+        <http:listener config-ref="GENAI_HTTP_Listener_Config"
+                       path="/ai/genai/analyze"
+                       allowedMethods="POST"/>
+
+        <logger level="INFO"
+                message="Incoming incident for GenAI analysis: #[payload]"/>
+
+        <!-- Build OpenAI request -->
+        <ee:transform doc:name="Build GenAI Prompt">
+            <ee:message>
+                <ee:set-payload><![CDATA[
+%dw 2.0
+output application/json
+---
+{
+  model: "gpt-4o-mini",
+  messages: [
+    {
+      role: "system",
+      content: "You are an enterprise IT incident classifier. Respond ONLY in valid JSON."
+    },
+    {
+      role: "user",
+      content:
+        "Analyze the following IT incident and return JSON with fields: " ++
+        "category, severity (LOW|MEDIUM|HIGH), confidence (0-1), recommendedGroup.\n\n" ++
+        write(payload, "application/json")
+    }
+  ],
+  temperature: 0.2
+}
+]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <!-- Retry ONLY on 429 -->
+        <until-successful maxRetries="5"
+                          millisBetweenRetries="2000"
+                          failureExpression="#[error.errorType == HTTP:TOO_MANY_REQUESTS]">
+
+            <try>
+
+                <!-- Call OpenAI -->
+                <http:request config-ref="GENAI_PROVIDER_HTTP"
+                              method="POST"
+                              path="/v1/chat/completions"
+                              doc:name="Call OpenAI">
+                    <http:headers><![CDATA[
+#[{
+  "Authorization": "Bearer ${OPENAI_API_KEY}",
+  "Content-Type": "application/json"
+}]
+]]></http:headers>
+                </http:request>
+
+                <!-- Parse model output -->
+                <ee:transform doc:name="Parse GenAI Response">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[
+%dw 2.0
+output application/json
+var content = payload.choices[0].message.content
+---
+read(content, "application/json")
+]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+
+            </try>
+        </until-successful>
+
+        <!-- Decision logic -->
+        <choice doc:name="Routing Decision">
+            <when expression='#[payload.confidence >= 0.85 and payload.severity == "HIGH"]'>
+                <ee:transform>
+                    <ee:message>
+                        <ee:set-payload><![CDATA[
+%dw 2.0
+output application/json
+---
+payload ++ { routeDecision: "AUTO_ASSIGN" }
+]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </when>
+
+            <otherwise>
+                <ee:transform>
+                    <ee:message>
+                        <ee:set-payload><![CDATA[
+%dw 2.0
+output application/json
+---
+payload ++ { routeDecision: "MANUAL_REVIEW" }
+]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </otherwise>
+        </choice>
+
+        <!-- FLOW-LEVEL ERROR HANDLER -->
+        <error-handler>
+            <on-error-continue type="HTTP:TOO_MANY_REQUESTS"
+                               logException="true">
+                <ee:transform doc:name="Fallback AI Decision">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[
+%dw 2.0
+output application/json
+---
+{
+  category: "UNKNOWN",
+  severity: "MEDIUM",
+  confidence: 0.6,
+  recommendedGroup: "IT-SUPPORT",
+  routeDecision: "MANUAL_REVIEW",
+  source: "FALLBACK_AI"
+}
+]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </on-error-continue>
+        </error-handler>
+
+    </flow>
+
+</mule>

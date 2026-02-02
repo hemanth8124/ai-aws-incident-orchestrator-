@@ -1,0 +1,188 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<mule xmlns:s3="http://www.mulesoft.org/schema/mule/s3"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd
+        http://www.mulesoft.org/schema/mule/s3 http://www.mulesoft.org/schema/mule/s3/current/mule-s3.xsd">
+
+    <!-- ===================== -->
+    <!-- S3 CONFIG -->
+    <!-- ===================== -->
+    <s3:config name="Amazon_S3_Configuration">
+        <s3:connection
+            accessKey="${AWS_ACCESS_KEY_ID}"
+            secretKey="${AWS_SECRET_ACCESS_KEY}"
+            region="us-east-2"/>
+    </s3:config>
+
+    <!-- ===================== -->
+    <!-- HTTP LISTENER (PROCESS API) -->
+    <!-- ===================== -->
+    <http:listener-config name="PROCESS_HTTP_Listener">
+        <http:listener-connection host="0.0.0.0" port="8082"/>
+    </http:listener-config>
+
+    <!-- ===================== -->
+    <!-- HTTP REQUEST CONFIGS -->
+    <!-- ===================== -->
+
+    <!-- AI Mock Service -->
+    <http:request-config name="AI_HTTP_Request">
+        <http:request-connection host="localhost" port="8083"/>
+    </http:request-config>
+
+    <!-- System Remedy API -->
+    <http:request-config name="SYSTEM_HTTP_Request">
+        <http:request-connection host="localhost" port="8084"/>
+    </http:request-config>
+
+    <!-- ===================== -->
+    <!-- PROCESS FLOW -->
+    <!-- ===================== -->
+    <flow name="incident-routing-process-flow">
+
+        <!-- Listener -->
+        <http:listener
+            config-ref="PROCESS_HTTP_Listener"
+            path="/process/incidents"
+            allowedMethods="POST"/>
+
+        <logger level="INFO" message="Process API received = #[payload]"/>
+
+        <!-- Correlation ID -->
+        <set-variable
+            variableName="correlationId"
+            value="#[attributes.headers.'X-Correlation-Id' default uuid()]"/>
+
+        <!-- Preserve original request -->
+        <set-variable
+            variableName="originalIncident"
+            value="#[payload]"/>
+
+        <!-- ===================== -->
+        <!-- PREPARE AI REQUEST -->
+        <!-- ===================== -->
+        <ee:transform doc:name="Prepare AI Request">
+            <ee:message>
+                <ee:set-payload><![CDATA[
+%dw 2.0
+output application/json
+---
+{
+  incidentId: vars.originalIncident.incidentId,
+  shortDescription: vars.originalIncident.shortDescription
+}
+]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <!-- Call AI Service -->
+        <http:request
+            doc:name="Call AI Service"
+            config-ref="AI_HTTP_Request"
+            method="POST"
+            path="/ai/analyze"/>
+
+        <!-- ===================== -->
+        <!-- AI ROUTING DECISION -->
+        <!-- ===================== -->
+        <ee:transform doc:name="Apply AI Routing Decision">
+            <ee:message>
+                <ee:set-payload><![CDATA[
+%dw 2.0
+output application/json
+---
+vars.originalIncident ++ {
+  aiResult: payload,
+  routeDecision:
+    if (payload.confidence > 0.85 and payload.severity == "HIGH")
+      "AUTO_ASSIGN"
+    else
+      "MANUAL_REVIEW"
+}
+]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <set-variable value="#[payload.aiResult]" doc:name="aiResult" doc:id="3c0c6bbc-00d6-4624-9ec2-9e29a455b70b" variableName="aiResult"/>
+		<logger level="INFO" message="Routing decision = #[payload.routeDecision]"/>
+
+        <!-- ===================== -->
+        <!-- AUDIT TO S3 -->
+        <!-- ===================== -->
+        <s3:put-object
+            doc:name="Audit Incident to S3"
+            config-ref="Amazon_S3_Configuration"
+            bucketName="itsm-incident-audit-dev"
+            key="#['incidents/' ++ payload.incidentId ++ '/' ++ (now() as String) ++ '.json']"/>
+
+        <!-- ===================== -->
+        <!-- PREPARE SYSTEM REMEDY REQUEST -->
+        <!-- ===================== -->
+        <ee:transform doc:name="Prepare System Remedy Request">
+            <ee:message>
+                <ee:set-payload><![CDATA[
+%dw 2.0
+output application/json
+---
+{
+  incidentId: payload.incidentId,
+  priority: payload.priority,
+  assignedGroup: payload.aiResult.recommendedGroup
+}
+]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <!-- Call System Remedy API -->
+       
+     <http:request
+    doc:name="Call System Remedy API"
+    config-ref="SYSTEM_HTTP_Request"
+    method="POST"
+    path="/system/remedy/incidents">
+
+    <!-- BODY MUST COME FIRST -->
+
+    <http:body ><![CDATA[#[{
+  incidentId: vars.originalIncident.incidentId,
+  assignedGroup: vars.aiResult.recommendedGroup,
+  priority: vars.originalIncident.priority
+}]]]></http:body>
+			<http:headers><![CDATA[#[{
+  "Content-Type": "application/json",
+  "X-Correlation-Id": vars.correlationId
+}]]]></http:headers>
+
+</http:request>
+
+       
+
+
+        <ee:transform doc:name="Final Process Response">
+            <ee:message>
+                <ee:set-payload><![CDATA[
+%dw 2.0
+output application/json
+---
+{
+  status: "ACCEPTED",
+  incidentId: payload.incidentId,
+  decision: vars.originalIncident.routeDecision default "AUTO_ASSIGN",
+  assignedGroup: payload.assignedGroup,
+  correlationId: vars.correlationId
+}
+]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+    </flow>
+
+</mule>

@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<mule xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd">
+
+    <!-- LISTENER CONFIG (Experience API) -->
+    <http:listener-config name="EXP_HTTP_Listener">
+        <http:listener-connection host="0.0.0.0" port="8081"/>
+    </http:listener-config>
+
+    <!-- REQUEST CONFIG (Calling Process API) -->
+    <http:request-config name="PROC_HTTP_Request">
+        <http:request-connection host="localhost" port="8082"/>
+    </http:request-config>
+
+    <flow name="incident-experience-flow">
+
+        <http:listener
+            config-ref="EXP_HTTP_Listener"
+            path="/api/incidents"
+            allowedMethods="POST"/>
+
+        <logger message="Incoming Incident = #[payload]" level="INFO"/>
+
+        <!-- Correlation ID -->
+        <set-variable
+            variableName="correlationId"
+            value="#[attributes.headers.'X-Correlation-Id' default uuid()]"/>
+
+        <choice>
+
+            <when expression="#[(payload.incidentId default null) != null and (payload.shortDescription default null) != null and sizeOf(payload.shortDescription) > 10]">
+
+                <http:request
+                    config-ref="PROC_HTTP_Request"
+                    method="POST"
+                    path="/process/incidents">
+
+                    <http:headers><![CDATA[
+                    #[
+                      {
+                        "X-Correlation-Id": vars.correlationId
+                      }
+                    ]
+                    ]]></http:headers>
+
+                </http:request>
+
+            </when>
+
+            <otherwise>
+                <raise-error type="VALIDATION:BAD_REQUEST"/>
+            </otherwise>
+
+        </choice>
+
+    </flow>
+
+</mule>
